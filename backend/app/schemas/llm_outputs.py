@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import List, Optional, Union
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ReviewSummary(BaseModel):
@@ -56,6 +56,20 @@ class BatchProductAnalysis(BaseModel):
     results: List[ProductAnalysis]
 
 
+class BatchAnalysisResult(BaseModel):
+    """Outcome of a (possibly interrupted) batch analysis run.
+
+    ``analyses`` always contains one entry per input product in the exact input
+    order; unfinished products carry placeholder analyses. ``interrupted`` and
+    ``warnings`` let callers distinguish "the model produced no analysis" from
+    "the request was cancelled before the model could be called".
+    """
+
+    analyses: List[ProductAnalysis]
+    interrupted: bool = False
+    warnings: List[str] = Field(default_factory=list)
+
+
 __all__ = [
     "ReviewSummary",
     "ReviewHighlightItem",
@@ -65,4 +79,5 @@ __all__ = [
     "KeySpec",
     "ProductAnalysis",
     "BatchProductAnalysis",
+    "BatchAnalysisResult",
 ]

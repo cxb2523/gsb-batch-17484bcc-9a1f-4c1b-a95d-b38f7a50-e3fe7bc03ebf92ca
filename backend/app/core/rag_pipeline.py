@@ -6,12 +6,12 @@ import math
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-from langchain.output_parsers import PydanticOutputParser
-from langchain.prompts import PromptTemplate
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models import BaseLLM
+from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.prompts import PromptTemplate
 from pydantic import ValidationError
 
 try:  # pragma: no cover - optional dependency
@@ -25,9 +25,38 @@ from backend.app.config import (
     RAG_MAX_PROMPT_TOKENS,
     RAG_MAX_REVIEW_CHARS,
 )
-from backend.app.schemas.llm_outputs import BatchProductAnalysis, KeySpec, ProductAnalysis, ReviewHighlights
+from backend.app.schemas.llm_outputs import (
+    BatchAnalysisResult,
+    BatchProductAnalysis,
+    KeySpec,
+    ProductAnalysis,
+    ReviewHighlights,
+)
 
 logger = logging.getLogger(__name__)
+
+# Warning text attached to placeholder analyses. Used by result assembly to
+# recognize placeholder output so it can never overwrite a real analysis.
+PLACEHOLDER_WARNING = (
+    "LLM was unable to produce structured output. This entry contains placeholder values."
+)
+INTERRUPTED_PLACEHOLDER_WARNING = (
+    "Batch analysis was interrupted before this product could be analyzed. "
+    "This entry contains placeholder values."
+)
+
+
+class BatchCancelledError(Exception):
+    """Raised internally when the cancellation signal is observed.
+
+    The check happens immediately before a model call; a call already in
+    flight is always allowed to complete, so its results are not lost.
+    """
+
+    def __init__(self, reason: str, chunk_index: Optional[int] = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.chunk_index = chunk_index
 
 
 class RAGPipeline:
@@ -93,16 +122,25 @@ class RAGPipeline:
         self._token_encoder = self._maybe_create_token_encoder()
 
     async def generate_batch_explanations(
-        self, query: str, products: List[Dict[str, Any]], chunk_size: Optional[int] = None
-    ) -> List[ProductAnalysis]:
+        self,
+        query: str,
+        products: List[Dict[str, Any]],
+        chunk_size: Optional[int] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+    ) -> BatchAnalysisResult:
         """Generate structured analyses for a batch of products.
 
         The method chunks products to stay within model limits, validates structured output
         with `PydanticOutputParser`, and falls back to single-product calls on parse errors.
+
+        Cancellation is cooperative: when ``is_cancelled`` returns ``True`` no further
+        model calls are started. Calls already in flight are awaited normally and their
+        results are kept. Every product without a completed analysis receives a
+        placeholder, and the interruption reason is surfaced in ``warnings``.
         """
 
         if not products:
-            return []
+            return BatchAnalysisResult(analyses=[], interrupted=False, warnings=[])
 
         product_lookup: Dict[str, Dict[str, Any]] = {}
         for product in products:
@@ -113,40 +151,83 @@ class RAGPipeline:
         effective_chunk_size = max(1, chunk_size or self.default_chunk_size)
         batching_enabled = self.batching_enabled and effective_chunk_size > 1
 
-        if not batching_enabled:
-            logger.info(
-                "Batching disabled; generating analyses sequentially",
-                extra={"product_count": len(products)},
-            )
-            per_product = await self._generate_per_product(query, products)
-            return self._ordered_results(products, per_product)
-
+        # Holds only real (non-placeholder) analyses, keyed by asin. Placeholder
+        # results are never stored here, so they can never overwrite valid output.
         analysis_by_asin: Dict[str, ProductAnalysis] = {}
-        chunks = self._chunk_products(products, effective_chunk_size)
-        logger.info(
-            "Submitting %s chunks for batched analysis",
-            len(chunks),
-            extra={
-                "product_count": len(products),
-                "chunk_size": effective_chunk_size,
-                "max_prompt_tokens": self.max_prompt_tokens,
-            },
+        interrupt_reason: Optional[str] = None
+
+        try:
+            if not batching_enabled:
+                logger.info(
+                    "Batching disabled; generating analyses sequentially",
+                    extra={"product_count": len(products)},
+                )
+                await self._generate_per_product(
+                    query, products, analysis_by_asin, product_lookup, is_cancelled,
+                    chunk_index=None,
+                )
+            else:
+                chunks = self._chunk_products(products, effective_chunk_size)
+                logger.info(
+                    "Submitting %s chunks for batched analysis",
+                    len(chunks),
+                    extra={
+                        "product_count": len(products),
+                        "chunk_size": effective_chunk_size,
+                        "max_prompt_tokens": self.max_prompt_tokens,
+                    },
+                )
+                await self._run_batched_chunks(
+                    query, chunks, analysis_by_asin, product_lookup, is_cancelled,
+                )
+        except BatchCancelledError as exc:
+            interrupt_reason = exc.reason
+            logger.info(
+                "Batch analysis interrupted; preserving %s completed analyses",
+                len(analysis_by_asin),
+                extra={"reason": interrupt_reason},
+            )
+
+        analyses = self._ordered_results(
+            products,
+            analysis_by_asin,
+            interrupted=interrupt_reason is not None,
+        )
+        warnings: List[str] = []
+        if interrupt_reason is not None:
+            warnings.append(
+                f"Batch analysis interrupted after cancellation signal: {interrupt_reason}. "
+                f"{len(analysis_by_asin)} of {len(products)} products were analyzed; "
+                "remaining products contain placeholder analyses."
+            )
+
+        return BatchAnalysisResult(
+            analyses=analyses,
+            interrupted=interrupt_reason is not None,
+            warnings=warnings,
         )
 
+    async def _run_batched_chunks(
+        self,
+        query: str,
+        chunks: List[List[Dict[str, Any]]],
+        analysis_by_asin: Dict[str, ProductAnalysis],
+        product_lookup: Dict[str, Dict[str, Any]],
+        is_cancelled: Optional[Callable[[], bool]],
+    ) -> None:
         for idx, chunk in enumerate(chunks):
             logger.debug(
                 "Processing chunk %s/%s", idx + 1, len(chunks), extra={"chunk_size": len(chunk)}
             )
+            # Cooperative cancellation: do not start any work (including the
+            # per-product fallback) for a new chunk once the signal arrives.
+            self._raise_if_cancelled(is_cancelled, chunk_index=idx)
+
             success = False
             for attempt in range(2):
                 try:
-                    results = await self._invoke_batch(query, chunk, attempt)
-                    for result in results:
-                        if result.asin:
-                            product_info = product_lookup.get(result.asin)
-                            analysis_by_asin[result.asin] = self._post_process_analysis(
-                                product_info, result
-                            )
+                    results = await self._invoke_batch(query, chunk, attempt, is_cancelled, idx)
+                    self._store_results(results, analysis_by_asin, product_lookup)
                     success = True
                     break
                 except (OutputParserException, ValidationError) as exc:
@@ -165,19 +246,51 @@ class RAGPipeline:
                     "Falling back to per-product generation for chunk",
                     extra={"chunk_index": idx, "chunk_size": len(chunk)},
                 )
-                per_product = await self._generate_per_product(query, chunk)
-                for result in per_product:
-                    if result.asin:
-                        product_info = product_lookup.get(result.asin)
-                        analysis_by_asin[result.asin] = self._post_process_analysis(
-                            product_info, result
-                        )
+                # BatchCancelledError raised inside the fallback propagates, which
+                # stops subsequent chunks from being scheduled.
+                await self._generate_per_product(
+                    query, chunk, analysis_by_asin, product_lookup, is_cancelled,
+                    chunk_index=idx,
+                )
 
-        return self._ordered_results(products, list(analysis_by_asin.values()))
+    def _store_results(
+        self,
+        results: List[ProductAnalysis],
+        analysis_by_asin: Dict[str, ProductAnalysis],
+        product_lookup: Dict[str, Dict[str, Any]],
+    ) -> None:
+        """Merge model output using first-write-wins semantics.
+
+        When the same asin appears in multiple chunks, the first valid analysis
+        wins; later valid analyses must not overwrite it. Placeholder analyses
+        (recognizable by their marker warning) are never stored.
+        """
+        for result in results:
+            asin = result.asin
+            if not asin or asin in analysis_by_asin or self._is_placeholder(result):
+                if asin and asin not in analysis_by_asin:
+                    logger.warning(
+                        "Discarding placeholder analysis for asin %s; "
+                        "placeholder results cannot populate the analysis map",
+                        asin,
+                    )
+                continue
+            product_info = product_lookup.get(asin)
+            analysis_by_asin[asin] = self._post_process_analysis(product_info, result)
 
     async def _invoke_batch(
-        self, query: str, chunk: List[Dict[str, Any]], attempt: int
+        self,
+        query: str,
+        chunk: List[Dict[str, Any]],
+        attempt: int,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+        chunk_index: Optional[int] = None,
     ) -> List[ProductAnalysis]:
+        # Every model call goes through this method, so this single check
+        # guarantees no new call starts after the cancellation signal. A call
+        # already in flight is not interrupted and is allowed to complete.
+        self._raise_if_cancelled(is_cancelled, chunk_index=chunk_index)
+
         extra_instruction = (
             "This is a retry because the previous response was not valid JSON. Ensure the"
             " output is a JSON object that matches the schema exactly."
@@ -214,17 +327,35 @@ class RAGPipeline:
         return parsed.results
 
     async def _generate_per_product(
-        self, query: str, products: List[Dict[str, Any]]
-    ) -> List[ProductAnalysis]:
-        results: List[ProductAnalysis] = []
+        self,
+        query: str,
+        products: List[Dict[str, Any]],
+        analysis_by_asin: Dict[str, ProductAnalysis],
+        product_lookup: Dict[str, Dict[str, Any]],
+        is_cancelled: Optional[Callable[[], bool]],
+        chunk_index: Optional[int],
+    ) -> None:
+        """Analyze products one at a time.
+
+        Only successfully generated analyses are stored (first-write-wins).
+        Products whose calls fail are simply absent from the map; the ordered
+        result assembly fills placeholders for any missing entries.
+        """
         for product in products:
+            self._raise_if_cancelled(is_cancelled, chunk_index=chunk_index)
+
+            asin = product.get("asin")
+            if asin and str(asin) in analysis_by_asin:
+                continue
+
             generated = False
             for attempt in range(2):
                 try:
-                    batch_results = await self._invoke_batch(query, [product], attempt)
+                    batch_results = await self._invoke_batch(
+                        query, [product], attempt, is_cancelled, chunk_index
+                    )
                     if batch_results:
-                        processed = self._post_process_analysis(product, batch_results[0])
-                        results.append(processed)
+                        self._store_results(batch_results, analysis_by_asin, product_lookup)
                         generated = True
                         break
                 except (OutputParserException, ValidationError) as exc:
@@ -239,12 +370,27 @@ class RAGPipeline:
 
             if not generated:
                 logger.error(
-                    "Unable to generate structured analysis for product; returning placeholder",
+                    "Unable to generate structured analysis for product; "
+                    "placeholder will be inserted during result assembly",
                     extra={"asin": product.get("asin")},
                 )
-                results.append(self._placeholder_analysis(product))
 
-        return results
+    @staticmethod
+    def _raise_if_cancelled(
+        is_cancelled: Optional[Callable[[], bool]], chunk_index: Optional[int]
+    ) -> None:
+        if is_cancelled is None:
+            return
+        try:
+            cancelled = bool(is_cancelled())
+        except Exception as exc:  # a broken signal must not silently abort the batch
+            logger.warning("Cancellation check raised %s; treating as not cancelled", exc)
+            return
+        if cancelled:
+            raise BatchCancelledError(
+                reason="cancellation signal received before model invocation",
+                chunk_index=chunk_index,
+            )
 
     def _post_process_analysis(
         self, product: Optional[Dict[str, Any]], analysis: ProductAnalysis
@@ -293,16 +439,26 @@ class RAGPipeline:
         return analysis
 
     def _ordered_results(
-        self, products: List[Dict[str, Any]], analyses: List[ProductAnalysis]
+        self,
+        products: List[Dict[str, Any]],
+        analysis_by_asin: Dict[str, ProductAnalysis],
+        interrupted: bool,
     ) -> List[ProductAnalysis]:
-        by_asin = {analysis.asin: analysis for analysis in analyses if analysis.asin}
+        """Assemble final results in strict input order.
+
+        Missing products (never analyzed, failed, or blocked by cancellation)
+        receive placeholders; the placeholder wording records whether the gap
+        was caused by an interruption.
+        """
         ordered: List[ProductAnalysis] = []
         for product in products:
             asin = product.get("asin")
-            if asin in by_asin:
-                ordered.append(by_asin[asin])
+            if asin and str(asin) in analysis_by_asin:
+                ordered.append(analysis_by_asin[str(asin)])
             else:
-                ordered.append(self._placeholder_analysis(product))
+                ordered.append(
+                    self._placeholder_analysis(product, interrupted=interrupted)
+                )
         return ordered
 
     def _format_product_block(self, product: Dict[str, Any]) -> str:
@@ -337,6 +493,14 @@ class RAGPipeline:
     def _chunk_products(
         self, products: List[Dict[str, Any]], chunk_size: int
     ) -> List[List[Dict[str, Any]]]:
+        """Split products into chunks bounded by count and estimated prompt tokens.
+
+        Both ``RAG_BATCH_SIZE`` (``chunk_size``) and ``RAG_MAX_PROMPT_TOKENS``
+        are hard limits. A product that alone exceeds the token budget is kept
+        as its own chunk rather than discarded: the current chunk is flushed
+        first and the oversized product starts a fresh single-product chunk,
+        even though its estimated size is over the cap.
+        """
         chunks: List[List[Dict[str, Any]]] = []
         current_chunk: List[Dict[str, Any]] = []
         current_tokens = 0
@@ -352,6 +516,8 @@ class RAGPipeline:
                 current_chunk = []
                 current_tokens = 0
 
+            # Note: when the product itself exceeds max_prompt_tokens, it still
+            # becomes a standalone chunk here (current_chunk is empty).
             current_chunk.append(product)
             current_tokens += product_tokens
 
@@ -453,11 +619,11 @@ class RAGPipeline:
 
         return specs
 
-    def _placeholder_analysis(self, product: Dict[str, Any]) -> ProductAnalysis:
+    def _placeholder_analysis(
+        self, product: Dict[str, Any], interrupted: bool = False
+    ) -> ProductAnalysis:
         asin = product.get("asin", "unknown")
-        warning = (
-            "LLM was unable to produce structured output. This entry contains placeholder values."
-        )
+        warning = INTERRUPTED_PLACEHOLDER_WARNING if interrupted else PLACEHOLDER_WARNING
         highlights = ReviewHighlights(
             overall_sentiment="unknown",
             positive=[],
@@ -472,6 +638,11 @@ class RAGPipeline:
             warnings=[warning],
             key_specs=key_specs,
         )
+
+    @staticmethod
+    def _is_placeholder(analysis: ProductAnalysis) -> bool:
+        warnings = analysis.warnings or []
+        return PLACEHOLDER_WARNING in warnings or INTERRUPTED_PLACEHOLDER_WARNING in warnings
 
     def _maybe_create_token_encoder(self):
         encoder = None

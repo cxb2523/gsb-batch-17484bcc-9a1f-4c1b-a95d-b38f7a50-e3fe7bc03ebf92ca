@@ -36,6 +36,8 @@ class SearchResponse(BaseModel):
     query: str
     count: int
     results: List[ProductSearchResult]
+    interrupted: bool = False
+    warnings: List[str] = Field(default_factory=list)
 
 
 __all__ = [
