@@ -325,3 +325,229 @@ def test_din_ablation_falls_back_to_sum_pooling(featurizer: RankingFeaturizer, p
 
     with pytest.raises(RuntimeError):
         ranker.attention_for_users(np.array([0]), np.array([0]))
+
+
+# ===========================================================================
+# DIN save/load structure guards
+# ===========================================================================
+def _din_config(use_attention: bool, use_recall_features: bool = False):
+    """Tiny DIN config matching the existing smoke-test dimensions."""
+    return OmegaConf.create({"seed": 0, "rank": {
+        "name": "din", "stage": "fine_rank",
+        "model": {
+            "embedding_dim": 8, "attention_hidden": [8], "dnn_hidden": [16, 8],
+            "dnn_dropout": 0.1, "use_attention": use_attention, "device": "cpu",
+        },
+        "input": {"use_recall_features": use_recall_features},
+        "train": {"epochs": 1, "batch_size": 16, "inference_batch_size": 64,
+                  "lr": 1e-3, "weight_decay": 0.0, "grad_clip": 5.0,
+                  "early_stopping_patience": 1},
+    }})
+
+
+def _featurizer_with(processed_dir: Path, recall_store=None) -> RankingFeaturizer:
+    """Fresh featurizer (the module fixture is module-scoped) so attaching a
+    recall store in one test cannot leak into another."""
+    f = RankingFeaturizer(
+        processed_dir=processed_dir, max_genres=4, max_seq_len=6,
+        recall_store=recall_store,
+    )
+    train_df = pd.read_parquet(processed_dir / "interactions.parquet")
+    f.build_sequences(train_df)
+    return f
+
+
+def _make_recall_store(n_users: int = N_USERS, n_items: int = N_ITEMS):
+    """Synthetic two-channel RecallFeatureStore (4 feature columns)."""
+    from neorec.ranking.recall_features import (
+        RecallFeatureStore,
+        _ChannelTable,
+    )
+    from neorec.recall.base import RecallResult
+
+    depth = 4
+    rng = np.random.default_rng(7)
+    store = RecallFeatureStore(
+        n_users=n_users, n_items=n_items,
+        channels=("als", "two_tower"), depth=depth,
+    )
+    user_ids = np.arange(n_users, dtype=np.int32)
+    for channel in store.channels:
+        item_ids = np.stack([
+            rng.choice(n_items, size=depth, replace=False) for _ in range(n_users)
+        ]).astype(np.int32)
+        scores = rng.uniform(0.0, 1.0, size=(n_users, depth)).astype(np.float32)
+        store._tables[channel] = _ChannelTable.from_result(
+            RecallResult(
+                user_ids=user_ids, item_ids=item_ids,
+                scores=scores, channel=channel,
+            ),
+            n_users=n_users, depth=depth,
+        )
+    assert store.n_features == 4
+    return store
+
+
+def test_din_save_load_roundtrip_bit_exact(
+    featurizer: RankingFeaturizer, pairs, tmp_path: Path
+):
+    """Matching structure: save -> load reproduces scores bit-for-bit and
+    attention weights keep their shape."""
+    from neorec.ranking.din import DINRanker
+
+    cfg = _din_config(use_attention=True)
+    train_pairs, valid_pairs = pairs
+    ranker = DINRanker(cfg, featurizer)
+    ranker.fit(train_pairs, valid_pairs)
+
+    u = np.array([0, 1, 2, 3], dtype=np.int64)
+    i = np.array([0, 1, 2, 3], dtype=np.int64)
+    scores_before = ranker.score(u, i)
+    weights_before, _, mask = ranker.attention_for_users(u, i)
+
+    ckpt = tmp_path / "din"
+    ranker.save(ckpt)
+
+    reloaded = DINRanker(cfg, featurizer)
+    reloaded.load(ckpt)
+    scores_after = reloaded.score(u, i)
+    weights_after, _, _ = reloaded.attention_for_users(u, i)
+
+    # Bit-exact, not merely all-close: the state_dict copy must be exact.
+    np.testing.assert_array_equal(scores_before, scores_after)
+    np.testing.assert_array_equal(weights_before, weights_after)
+    assert weights_after.shape == (len(u), featurizer.max_seq_len)
+    assert weights_after.shape == weights_before.shape
+    assert np.all(weights_after[mask == 0] == 0)
+    # Structural switches were persisted for the loader's validation.
+    meta = json.loads((ckpt / "meta.json").read_text())
+    assert meta["use_attention"] is True
+    assert meta["n_recall_features"] == 0
+
+
+def test_din_load_rejects_attention_switch_conflict(
+    featurizer: RankingFeaturizer, pairs, tmp_path: Path
+):
+    """A use_attention mismatch must fail naming the field plus saved and
+    current values — in both directions (the False->True case has identical
+    tensor shapes and would otherwise load silently onto the wrong structure).
+    """
+    from neorec.ranking.din import DINRanker, DINStructureMismatchError
+
+    train_pairs, valid_pairs = pairs
+    u = np.array([0, 1], dtype=np.int64)
+    i = np.array([0, 1], dtype=np.int64)
+
+    # Direction 1: saved WITH attention, rebuilt WITHOUT.
+    cfg_attn = _din_config(use_attention=True)
+    ranker_attn = DINRanker(cfg_attn, featurizer)
+    ranker_attn.fit(train_pairs, valid_pairs)
+    ckpt_attn = tmp_path / "din_attn"
+    ranker_attn.save(ckpt_attn)
+
+    cfg_no_attn = _din_config(use_attention=False)
+    wrong = DINRanker(cfg_no_attn, featurizer)
+    with pytest.raises(DINStructureMismatchError) as exc:
+        wrong.load(ckpt_attn)
+    msg = str(exc.value)
+    assert "use_attention" in msg
+    assert "True" in msg and "False" in msg
+    # The failed load leaves the freshly-built model untouched: attention
+    # stays off and no checkpoint weights were partially applied.
+    assert wrong.model.use_attention is False
+    assert wrong.model.attention is None
+
+    # Direction 2: saved WITHOUT attention, rebuilt WITH — same parameter
+    # shapes, so load_state_dict alone would accept it silently.
+    ranker_no_attn = DINRanker(cfg_no_attn, featurizer)
+    ranker_no_attn.fit(train_pairs, valid_pairs)
+    ckpt_no_attn = tmp_path / "din_no_attn"
+    ranker_no_attn.save(ckpt_no_attn)
+
+    wrong2 = DINRanker(cfg_attn, featurizer)
+    with pytest.raises(DINStructureMismatchError) as exc2:
+        wrong2.load(ckpt_no_attn)
+    msg2 = str(exc2.value)
+    assert "use_attention" in msg2
+    assert "saved=False" in msg2 and "current=True" in msg2
+
+    # Sanity: the matching combination still loads and scores identically.
+    good = DINRanker(cfg_no_attn, featurizer)
+    good.load(ckpt_no_attn)
+    np.testing.assert_array_equal(
+        ranker_no_attn.score(u, i), good.score(u, i)
+    )
+
+
+def test_din_attention_export_raises_when_attention_off(
+    featurizer: RankingFeaturizer, pairs, tmp_path: Path
+):
+    """A checkpoint trained with sum pooling must give a clear error on
+    attention_for_users after loading — never an empty array or a crash deep
+    inside the network."""
+    from neorec.ranking.din import DINRanker
+
+    cfg = _din_config(use_attention=False)
+    train_pairs, valid_pairs = pairs
+    ranker = DINRanker(cfg, featurizer)
+    ranker.fit(train_pairs, valid_pairs)
+    ckpt = tmp_path / "din_sum_pool"
+    ranker.save(ckpt)
+
+    reloaded = DINRanker(cfg, featurizer)
+    reloaded.load(ckpt)  # matching structure loads fine
+    assert reloaded.model.use_attention is False
+
+    with pytest.raises(RuntimeError, match="use_attention"):
+        reloaded.attention_for_users(
+            np.array([0, 1], dtype=np.int64),
+            np.array([0, 1], dtype=np.int64),
+        )
+
+
+def test_din_load_rejects_missing_recall_store(
+    processed_dir: Path, pairs, tmp_path: Path
+):
+    """use_recall_features=True at save time but no RecallFeatureStore
+    mounted on the loading featurizer: the rebuilt DIN's recall input width
+    collapses to 0. Load must reject it rather than run with zero-width
+    recall input. Re-attaching the store restores the round-trip."""
+    from neorec.ranking.din import DINRanker, DINStructureMismatchError
+
+    train_pairs, valid_pairs = pairs
+    store = _make_recall_store()
+    cfg = _din_config(use_attention=True, use_recall_features=True)
+
+    # Train + save with recall features mounted (4 recall columns).
+    ranker = DINRanker(cfg, _featurizer_with(processed_dir, store))
+    ranker.fit(train_pairs, valid_pairs)
+    assert ranker.model.n_recall_features == store.n_features
+    ckpt = tmp_path / "din_recall"
+    ranker.save(ckpt)
+    meta = json.loads((ckpt / "meta.json").read_text())
+    assert meta["use_recall_features"] is True
+    assert meta["n_recall_features"] == store.n_features
+
+    u = np.array([0, 1, 2], dtype=np.int64)
+    i = np.array([0, 1, 2], dtype=np.int64)
+    scores_before = ranker.score(u, i)
+
+    # Rebuild on a featurizer with NO recall store while the switch stays on:
+    # n_recall_features collapses to 0 and load must refuse.
+    bare_featurizer = _featurizer_with(processed_dir, recall_store=None)
+    broken = DINRanker(cfg, bare_featurizer)
+    assert broken.model.n_recall_features == 0
+    with pytest.raises(DINStructureMismatchError) as exc:
+        broken.load(ckpt)
+    msg = str(exc.value)
+    assert "n_recall_features" in msg
+    assert "recall_store" in msg
+    assert f"saved={store.n_features}" in msg
+    assert "current=0" in msg
+
+    # Re-attach the store: structure matches again and the round-trip is
+    # bit-exact, with recall columns flowing into the model.
+    restored = DINRanker(cfg, _featurizer_with(processed_dir, store))
+    restored.load(ckpt)
+    assert restored.model.n_recall_features == store.n_features
+    np.testing.assert_array_equal(scores_before, restored.score(u, i))

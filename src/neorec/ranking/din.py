@@ -46,12 +46,24 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from omegaconf import OmegaConf
 from torch.utils.data import DataLoader, TensorDataset
 
 from neorec.ranking.base import BaseRanker
 from neorec.ranking.features import RankingFeaturizer
 
 log = logging.getLogger(__name__)
+
+
+class DINStructureMismatchError(RuntimeError):
+    """Checkpoint structure conflicts with the freshly rebuilt DIN.
+
+    Raised *before* ``load_state_dict`` when a structural switch or dimension
+    recorded in ``meta.json`` differs from the model being hydrated, so a
+    mismatch can never degrade into a shape-crash or a silent wrong-structure
+    load. The message lists every conflicting field with its saved value and
+    the current model's value.
+    """
 
 
 # ===========================================================================
@@ -108,6 +120,10 @@ class DIN(nn.Module):
         self.cardinalities = dict(cardinalities)
         self.num_genres = num_genres
         self.embedding_dim = embedding_dim
+        # Structural hyper-parameters — kept verbatim so save/load can detect
+        # a mismatch between the checkpoint and the rebuilt network.
+        self.attention_hidden = tuple(attention_hidden)
+        self.dnn_hidden = tuple(dnn_hidden)
         self.n_recall_features = int(n_recall_features)
         self.side_fields = [f for f in cardinalities if f not in ("user_id", "item_id")]
 
@@ -213,9 +229,23 @@ class DINRanker(BaseRanker):
         super().__init__(cfg, featurizer)
         self.device = torch.device(cfg.rank.model.get("device", "cpu"))
         cards = featurizer.cardinalities()
-        n_recall_features = (
-            featurizer.recall_store.n_features if featurizer.recall_store is not None else 0
+        # ``use_recall_features`` lives under rank.input in the Hydra configs.
+        # The effective structural quantity is still ``n_recall_features``:
+        # the switch only controls whether the store is mounted.
+        self.use_recall_features = bool(
+            OmegaConf.select(cfg, "rank.input.use_recall_features", default=False)
         )
+        store = getattr(featurizer, "recall_store", None)
+        n_recall_features = store.n_features if store is not None else 0
+        if self.use_recall_features and store is None:
+            # Defer the hard failure to load() when a checkpoint actually
+            # requires recall columns; construction itself stays possible so
+            # the misconfigured ranker can still be inspected / reconfigured.
+            log.warning(
+                "use_recall_features=True but featurizer has no recall_store "
+                "mounted; building DIN with n_recall_features=0. Loading a "
+                "checkpoint that used recall features will be rejected."
+            )
         self.model = DIN(
             cardinalities=cards,
             num_genres=featurizer.schema.num_genres,
@@ -319,7 +349,7 @@ class DINRanker(BaseRanker):
         self.model.eval()
         bs = int(self.cfg.rank.train.get("inference_batch_size",
                                           self.cfg.rank.train.batch_size))
-        out = np.zeros(len(user_ids), dtype=np.float32)
+        out: np.ndarray = np.zeros(len(user_ids), dtype=np.float32)
         with torch.no_grad():
             for i in range(0, len(user_ids), bs):
                 j = min(i + bs, len(user_ids))
@@ -334,6 +364,12 @@ class DINRanker(BaseRanker):
         target_items: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(weights, history, mask)`` for visualisation."""
+        if not self.model.use_attention or self.model.attention is None:
+            raise RuntimeError(
+                "attention_for_users() requires use_attention=True, but this "
+                f"DIN was built/loaded with use_attention={self.model.use_attention}; "
+                "no attention weights exist for a sum-pooling model."
+            )
         self.model.eval()
         with torch.no_grad():
             tensors = self._batch_to_tensors(user_ids, target_items)
@@ -344,19 +380,112 @@ class DINRanker(BaseRanker):
             tensors["history_mask"].cpu().numpy(),
         )
 
+    # Fields that define the network's parameter layout. If any of them
+    # differs between a checkpoint's meta.json and the rebuilt model, the
+    # state_dict cannot be mapped onto it correctly — either it crashes on
+    # shape mismatch or, when dimensions happen to coincide, loads into the
+    # wrong structure silently. Validating them up front turns both cases
+    # into an explicit, diagnosable failure.
+    _STRUCTURE_FIELDS: tuple[str, ...] = (
+        "use_attention",
+        "attention_hidden",
+        "dnn_hidden",
+        "embedding_dim",
+        "n_recall_features",
+        "num_genres",
+        "cardinalities",
+    )
+
+    def _structure_meta(self) -> dict[str, object]:
+        """Snapshot of every structural field needed to rebuild this DIN."""
+        return {
+            "use_attention": bool(self.model.use_attention),
+            "attention_hidden": list(self.model.attention_hidden),
+            "dnn_hidden": list(self.model.dnn_hidden),
+            "embedding_dim": int(self.model.embedding_dim),
+            "n_recall_features": int(self.model.n_recall_features),
+            "num_genres": int(self.model.num_genres),
+            "cardinalities": dict(self.model.cardinalities),
+        }
+
+    @staticmethod
+    def _normalise_struct_value(value: object) -> object:
+        """Lists (JSON) and tuples (model) must compare equal field-by-field."""
+        if isinstance(value, (list, tuple)):
+            return tuple(value)
+        return value
+
+    def _check_structure(self, saved_meta: dict[str, object]) -> None:
+        """Raise :class:`DINStructureMismatchError` on any structural conflict.
+
+        The message names every conflicting field with the value recorded at
+        save time and the value the current rebuilt model carries. Fields
+        absent from an older checkpoint are skipped so legacy artefacts still
+        load when their recorded structure matches.
+        """
+        current = self._structure_meta()
+        conflicts: list[str] = []
+        for field_name in self._STRUCTURE_FIELDS:
+            if field_name not in saved_meta:
+                continue
+            saved_value = self._normalise_struct_value(saved_meta[field_name])
+            current_value = self._normalise_struct_value(current[field_name])
+            if saved_value != current_value:
+                conflicts.append(
+                    f"  - {field_name}: saved={saved_value!r}, "
+                    f"current={current_value!r}"
+                )
+
+        # Recall-feature lifecycle: the switch was on at save time but the
+        # featurizer mounted on this ranker has no RecallFeatureStore, so the
+        # rebuilt DIN's recall input width collapsed to 0. Refuse instead of
+        # silently dropping the recall columns and running with a different
+        # (zero-width) input.
+        store = getattr(self.featurizer, "recall_store", None)
+        saved_n_recall = saved_meta.get("n_recall_features")
+        if (
+            isinstance(saved_n_recall, int)
+            and saved_n_recall > 0
+            and store is None
+            and self.model.n_recall_features == 0
+        ):
+            conflicts.append(
+                "  - recall_store: saved checkpoint requires "
+                f"n_recall_features={saved_n_recall} but the featurizer "
+                "has no RecallFeatureStore mounted, so the rebuilt model has "
+                "n_recall_features=0 (zero-width recall input)"
+            )
+
+        if conflicts:
+            raise DINStructureMismatchError(
+                "Refusing to load DIN checkpoint: network structure conflicts "
+                "between the saved artefact and the current model "
+                f"({saved_meta.get('name', 'din')!r}):\n"
+                + "\n".join(conflicts)
+                + "\nRebuild the ranker with matching switches/inputs "
+                  "(use_attention / use_recall_features and a mounted "
+                  "RecallFeatureStore) before loading."
+            )
+
     def save(self, path: str | Path) -> None:
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
         torch.save(self.model.state_dict(), path / "din.pt")
-        (path / "meta.json").write_text(json.dumps({
+        # ``use_recall_features`` records the config switch itself;
+        # ``n_recall_features`` is the effective structural width.
+        meta: dict[str, object] = {
             "name": self.name,
-            "cardinalities": self.model.cardinalities,
-            "num_genres": self.model.num_genres,
-            "embedding_dim": self.model.embedding_dim,
-            "use_attention": self.model.use_attention,
-            "n_recall_features": self.model.n_recall_features,
-        }, indent=2))
+            "use_recall_features": bool(self.use_recall_features),
+        }
+        meta.update(self._structure_meta())
+        (path / "meta.json").write_text(json.dumps(meta, indent=2))
 
     def load(self, path: str | Path) -> None:
         path = Path(path)
+        saved_meta = json.loads((path / "meta.json").read_text())
+        # Validate structure BEFORE touching the state_dict so every mismatch
+        # — including dimension-coincident ones load_state_dict would accept —
+        # fails with an actionable diagnostic rather than a shape error or a
+        # silent wrong-structure load.
+        self._check_structure(saved_meta)
         self.model.load_state_dict(torch.load(path / "din.pt", map_location=self.device))
