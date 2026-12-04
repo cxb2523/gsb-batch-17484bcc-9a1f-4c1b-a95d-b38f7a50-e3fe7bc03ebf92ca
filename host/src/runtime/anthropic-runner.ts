@@ -535,21 +535,177 @@ function parseMcpToolResultContent(raw: string | { text: string }[] | undefined)
   return blocks.length > 0 ? blocks : raw;
 }
 
+type AnthropicContentBlock = Record<string, any>;
+
+interface MappedMessage {
+  role: 'user' | 'assistant';
+  content: AnthropicContentBlock[];
+}
+
+/** Plain text view of a ChatMessage content field (string or text parts). */
+function contentToText(content: ChatMessage['content']): string {
+  return typeof content === 'string' ? content : content.map((c) => c.text).join(' ');
+}
+
+function isThinkingBlock(block: AnthropicContentBlock | undefined): boolean {
+  return !!block && (block.type === 'thinking' || block.type === 'redacted_thinking');
+}
+
+/**
+ * Replays a user turn in the order the API requires: every tool_result block
+ * first, then the remaining blocks. Tool results must open the user message
+ * that follows an assistant tool_use turn — merging a later user turn (e.g. the
+ * wrap-up notice after skipped calls) must not push text in front of them.
+ */
+function orderUserBlocks(blocks: AnthropicContentBlock[]): AnthropicContentBlock[] {
+  const toolResults = blocks.filter((b) => b.type === 'tool_result');
+  const rest = blocks.filter((b) => b.type !== 'tool_result');
+  return [...toolResults, ...rest];
+}
+
+/**
+ * Replays an assistant turn as thinking/redacted_thinking → text → tool_use.
+ * Thinking blocks keep their exact object (signature included) and must
+ * precede everything else. Merging adjacent assistant messages must not bury
+ * them behind another message's text or separate them from their tool calls,
+ * so the merged blocks are regrouped into this order.
+ */
+function orderAssistantBlocks(blocks: AnthropicContentBlock[]): AnthropicContentBlock[] {
+  const thinking = blocks.filter(isThinkingBlock);
+  const texts = blocks.filter((b) => b.type === 'text');
+  const toolUses = blocks.filter((b) => b.type === 'tool_use');
+  const rest = blocks.filter((b) => !isThinkingBlock(b) && b.type !== 'text' && b.type !== 'tool_use');
+  return [...thinking, ...texts, ...toolUses, ...rest];
+}
+
+/**
+ * Enforces the API's history shape until stable:
+ * 1. no empty turns,
+ * 2. alternating user/assistant turns (adjacent same-role turns merged, keeping
+ *    thinking blocks in front and tool results first),
+ * 3. every tool_use answered by a tool_result (see fixToolPairing).
+ * One pass can feed the next: dropping an orphan result may empty a turn, and
+ * merging that turn away may put two assistant turns side by side. Iterate
+ * until a pass changes nothing (bounded, since each pass only shortens the
+ * list or fills missing results once).
+ */
+function normalizeMessages(messages: MappedMessage[]): void {
+  for (let pass = 0; pass < 5; pass++) {
+    let changed = false;
+
+    // 1. Drop empty turns (the API rejects empty content).
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].content.length === 0) {
+        messages.splice(i, 1);
+        changed = true;
+      }
+    }
+
+    // 2. Merge adjacent same-role turns, regrouping their blocks.
+    const merged: MappedMessage[] = [];
+    for (const m of messages) {
+      const last = merged[merged.length - 1];
+      if (last && last.role === m.role) {
+        const blocks = [...last.content, ...m.content];
+        last.content = m.role === 'assistant'
+          ? orderAssistantBlocks(blocks)
+          : orderUserBlocks(blocks);
+        changed = true;
+      } else {
+        merged.push({
+          role: m.role,
+          content: m.role === 'assistant'
+            ? orderAssistantBlocks(m.content)
+            : orderUserBlocks(m.content)
+        });
+      }
+    }
+    messages.splice(0, messages.length, ...merged);
+
+    // 3. Pair tool_use with tool_result.
+    if (fixToolPairing(messages)) changed = true;
+
+    if (!changed) break;
+  }
+}
+
+/**
+ * Keeps tool_use and tool_result paired after the merge pass. Every tool_use
+ * needs a tool_result in the user message that immediately follows its assistant
+ * message; a result whose tool_use is not in that message is dropped (the API
+ * rejects both shapes). A call without a recorded result — e.g. a run that
+ * exited before the result was pushed — gets an error result so the turn stays
+ * replayable. Returns true when the history was changed.
+ */
+function fixToolPairing(messages: MappedMessage[]): boolean {
+  let changed = false;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+
+    if (message.role === 'user') {
+      const previous = messages[i - 1];
+      const answeredToolUses = new Set(
+        previous && previous.role === 'assistant'
+          ? previous.content.filter((b) => b.type === 'tool_use').map((b) => b.id)
+          : []
+      );
+      const kept = message.content.filter(
+        (b) => b.type !== 'tool_result' || answeredToolUses.has(b.tool_use_id)
+      );
+      if (kept.length !== message.content.length) {
+        message.content = kept;
+        changed = true;
+      }
+      continue;
+    }
+
+    const toolUseIds = message.content
+      .filter((b) => b.type === 'tool_use')
+      .map((b) => b.id);
+    if (toolUseIds.length === 0) continue;
+
+    let next = messages[i + 1];
+    if (!next || next.role !== 'user') {
+      next = { role: 'user', content: [] };
+      messages.splice(i + 1, 0, next);
+      changed = true;
+    }
+    const answeredIds = new Set(
+      next.content.filter((b) => b.type === 'tool_result').map((b) => b.tool_use_id)
+    );
+    const missing = toolUseIds.filter((id) => !answeredIds.has(id));
+    if (missing.length > 0) {
+      next.content = [
+        ...missing.map((id) => ({
+          type: 'tool_result',
+          tool_use_id: id,
+          content: 'Error: No result was recorded for this tool call.',
+          is_error: true
+        })),
+        ...next.content
+      ];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function mapMessagesForAnthropic(messages: ChatMessage[]) {
   let system = '';
-  const anthropicMessages: any[] = [];
+  const anthropicMessages: MappedMessage[] = [];
 
   for (const msg of messages) {
     if (msg.role === 'system') {
-      system += (system ? '\n' : '') + (typeof msg.content === 'string' ? msg.content : msg.content.map(c => c.text).join(' '));
+      system += (system ? '\n' : '') + contentToText(msg.content);
       continue;
     }
 
     if (msg.role === 'tool') {
-      // Anthropic tools must be inside a message with role 'user' containing a tool_result block
-      // We look if the last message was a 'user' message containing tool results, if not we create one.
+      // Anthropic tool results live in a 'user' message as tool_result blocks.
+      // Append to the trailing user turn (created if needed); the final ordering
+      // pass puts every tool_result in front of any text in that message.
       let lastMsg = anthropicMessages[anthropicMessages.length - 1];
-      if (!lastMsg || lastMsg.role !== 'user' || !Array.isArray(lastMsg.content)) {
+      if (!lastMsg || lastMsg.role !== 'user') {
         lastMsg = { role: 'user', content: [] };
         anthropicMessages.push(lastMsg);
       }
@@ -562,14 +718,15 @@ export function mapMessagesForAnthropic(messages: ChatMessage[]) {
     }
 
     if (msg.role === 'assistant') {
-      const content: any[] = [];
-      // Thinking blocks must be replayed verbatim and must precede text and
-      // tool_use blocks — the API validates order and signatures.
-      if (Array.isArray(msg.reasoning_blocks) && msg.reasoning_blocks.length > 0) {
-        content.push(...msg.reasoning_blocks);
+      const content: AnthropicContentBlock[] = [];
+      // Thinking blocks must be replayed verbatim (token-for-token, signature
+      // included) and first — the API validates their position and signature.
+      if (Array.isArray(msg.reasoning_blocks)) {
+        content.push(...msg.reasoning_blocks as AnthropicContentBlock[]);
       }
-      if (msg.content) {
-        content.push({ type: 'text', text: typeof msg.content === 'string' ? msg.content : msg.content.map(c => c.text).join(' ') });
+      const text = contentToText(msg.content);
+      if (text) {
+        content.push({ type: 'text', text });
       }
       if (msg.tool_calls) {
         for (const tc of msg.tool_calls) {
@@ -581,51 +738,25 @@ export function mapMessagesForAnthropic(messages: ChatMessage[]) {
           });
         }
       }
-      anthropicMessages.push({ role: 'assistant', content });
+      if (content.length > 0) {
+        anthropicMessages.push({ role: 'assistant', content });
+      }
       continue;
     }
 
     if (msg.role === 'user') {
-      anthropicMessages.push({
-        role: 'user',
-        content: typeof msg.content === 'string' ? msg.content : msg.content.map(c => c.text).join(' ')
-      });
-    }
-  }
-
-  // Claude requirements:
-  // 1. Alternating user/assistant roles.
-  // 2. Must start with 'user'.
-  // 3. No empty content.
-  
-  // Simple fix for consecutive same roles or missing starts
-  const fixedMessages: any[] = [];
-  for (const m of anthropicMessages) {
-    const last = fixedMessages[fixedMessages.length - 1];
-    if (last && last.role === m.role) {
-      if (m.role === 'user') {
-        // Merge user messages
-        if (typeof last.content === 'string' && typeof m.content === 'string') {
-          last.content += '\n' + m.content;
-        } else {
-          last.content = [
-            ...(Array.isArray(last.content) ? last.content : [{ type: 'text', text: last.content }]),
-            ...(Array.isArray(m.content) ? m.content : [{ type: 'text', text: m.content }])
-          ];
-        }
-      } else {
-        // Merge assistant messages
-        last.content = [
-            ...(Array.isArray(last.content) ? last.content : [{ type: 'text', text: last.content }]),
-            ...(Array.isArray(m.content) ? m.content : [{ type: 'text', text: m.content }])
-        ];
+      const text = contentToText(msg.content);
+      if (text) {
+        anthropicMessages.push({ role: 'user', content: [{ type: 'text', text }] });
       }
-    } else {
-      fixedMessages.push(m);
     }
   }
 
-  return { system, messages: fixedMessages };
+  // Claude requirements: alternating user/assistant turns, every tool_use
+  // answered by a tool_result, no empty content — see normalizeMessages.
+  normalizeMessages(anthropicMessages);
+
+  return { system, messages: anthropicMessages };
 }
 
 /**
@@ -633,15 +764,25 @@ export function mapMessagesForAnthropic(messages: ChatMessage[]) {
  * so the conversation history up to this point is cached and read back on the
  * next request (incremental prompt caching). String content is promoted to a
  * single text block to carry the marker.
+ *
+ * Thinking and redacted_thinking blocks are never touched: the API requires
+ * them replayed exactly as received, signature included, and a cache marker on
+ * one would rewrite it. If such a block were last, the marker moves back to
+ * the last ordinary block of that same message.
  */
-function markLastMessageForCaching(messages: any[]): void {
-  if (messages.length === 0) return;
+export function markLastMessageForCaching(messages: any[]): void {
+  if (!Array.isArray(messages) || messages.length === 0) return;
   const last = messages[messages.length - 1];
   if (typeof last.content === 'string') {
     last.content = [{ type: 'text', text: last.content, cache_control: { type: 'ephemeral' } }];
-  } else if (Array.isArray(last.content) && last.content.length > 0) {
-    const block = last.content[last.content.length - 1];
-    last.content[last.content.length - 1] = { ...block, cache_control: { type: 'ephemeral' } };
+    return;
+  }
+  if (!Array.isArray(last.content) || last.content.length === 0) return;
+  for (let i = last.content.length - 1; i >= 0; i--) {
+    const block = last.content[i];
+    if (!block || typeof block !== 'object' || isThinkingBlock(block)) continue;
+    last.content[i] = { ...block, cache_control: { type: 'ephemeral' } };
+    return;
   }
 }
 
