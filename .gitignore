@@ -1,0 +1,16 @@
+__pycache__/
+*.py[oc]
+.pytest_cache/
+build/
+dist/
+wheels/
+*.egg-info
+node_modules
+.venv
+.env
+.DS_Store
+data
+docs
+scripts
+diff.patch
+e2e-artifacts/
