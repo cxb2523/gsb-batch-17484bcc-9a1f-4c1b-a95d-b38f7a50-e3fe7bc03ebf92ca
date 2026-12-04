@@ -2,8 +2,10 @@
 import re
 
 from openai import OpenAI
+from openai import RateLimitError
 
 from src import config
+from src.llm.key_rotator import KeyRotator
 from src.utils.logger import get_logger
 
 
@@ -17,6 +19,10 @@ UNTRUSTED_NOTICE = (
 MAX_FIELD = 4000
 HISTORY_TURNS = 6
 HISTORY_CHARS = 1500
+# 追問檢索：只帶最近幾輪對話，每則訊息與整條合併查詢都設長度上限，避免無限增長。
+CONTEXT_TURNS = 3
+CONTEXT_CHARS_PER_MSG = 300
+CONTEXT_QUERY_CHARS = 600
 
 
 def _clean(text, limit=MAX_FIELD):
@@ -46,17 +52,77 @@ def _history_messages(history):
     return out
 
 
+def build_context_query(question, history):
+    """把最近對話壓縮成一條可檢索的查詢，接上本輪問題。
+
+    追問常省略主詞（「那它的缺點呢？」），只看本輪問題會檢索不到相關論文。
+    取最近 CONTEXT_TURNS 輪（user/assistant 各一則）的內容，逐則與整條查詢
+    都截斷，避免提示與查詢無限增長。沒有歷史時直接回傳原問題。
+    """
+    question = str(question or "").strip()
+    snippets = []
+    for m in (history or [])[-CONTEXT_TURNS * 2:]:
+        role = m.get("role")
+        content = str(m.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            snippets.append(content[:CONTEXT_CHARS_PER_MSG])
+    if not snippets:
+        return question
+    merged = " ".join([*snippets, question]).strip()
+    return merged[:CONTEXT_QUERY_CHARS] or question
+
+
 class GroqClient:
-    def __init__(self):
+    def __init__(self, rotator=None):
         self.logger = get_logger(self.__class__.__name__)
         self.model = config.GROQ_MODEL
-        self.client = OpenAI(
-            api_key=config.GROQ_API_KEY,
-            base_url=config.GROQ_BASE_URL,
+        # rotator 可注入（離線測試）；正式環境由 GROQ_API_KEYS / GROQ_API_KEY 組成
+        self.rotator = rotator or KeyRotator(
+            config.GROQ_API_KEYS or [config.GROQ_API_KEY],
+            cooldown=config.GROQ_KEY_COOLDOWN,
         )
+        # 每把金鑰各自一個 OpenAI 用戶端，輪替時只換實例不重建連線設定
+        self._clients = {
+            key: OpenAI(api_key=key, base_url=config.GROQ_BASE_URL)
+            for key in self.rotator.keys
+        }
+        # 向後相容：單一金鑰場景直接拿預設 client；不在此呼叫 rotator.next()，
+        # 否則會提前推動輪替指標，讓第一次正式請求跳過第一把金鑰
+        self.client = self._clients[self.rotator.keys[0]]
+
+    def _create(self, **kwargs):
+        """帶金鑰輪替的 chat.completions.create。
+
+        遇到 429 就把該金鑰標記冷卻並換下一把重試，每把每輪最多試一次；
+        全部金鑰都在冷卻時，rotator 會回傳最早恢復的那把而不是崩潰。
+        非限流錯誤（認證、網路等）照慣例往上丟，由各方法的兜底處理。
+        未設定 rotator（測試或單金鑰舊式建構）時直接用 self.client。
+        """
+        if not getattr(self, "rotator", None):
+            return self.client.chat.completions.create(**kwargs)
+        for _ in range(len(self.rotator.keys)):
+            key = self.rotator.next()
+            client = self._clients[key]
+            try:
+                result = client.chat.completions.create(**kwargs)
+                self.client = client
+                return result
+            except RateLimitError:
+                self.rotator.mark_rate_limited(key)
+        # 每把都試過且被限流：用最早恢復的金鑰最後試一次，仍失敗才丟出（不吞掉例外）
+        self.logger.warning("所有 Groq 金鑰皆在冷卻，改用最早恢復者再試一次")
+        key = self.rotator.next()
+        client = self._clients[key]
+        try:
+            result = client.chat.completions.create(**kwargs)
+        except RateLimitError:
+            self.rotator.mark_rate_limited(key)
+            raise
+        self.client = client
+        return result
 
     def _chat(self, system, user, temperature=0.3, max_tokens=800):
-        resp = self.client.chat.completions.create(
+        resp = self._create(
             model=self.model,
             temperature=temperature,
             max_tokens=max_tokens,
@@ -69,7 +135,7 @@ class GroqClient:
 
     def stream_chat(self, system, user, temperature=0.3, max_tokens=1000, history=None):
         """逐字串流版 _chat：yield 文字增量（SSE 用）。history 為先前的對話訊息。"""
-        stream = self.client.chat.completions.create(
+        stream = self._create(
             model=self.model,
             temperature=temperature,
             max_tokens=max_tokens,
@@ -88,7 +154,11 @@ class GroqClient:
                 yield delta
 
     def stream_answer(self, question, papers, history=None):
-        """answer 的串流版：依檢索論文逐字回答；history 讓追問能參考前文。"""
+        """answer 的串流版：依檢索論文逐字回答；history 讓追問能參考前文。
+
+        沒有新論文但有歷史時不早退——追問可能完全靠歷史語境就能檢索，
+        檢索與否由上層依合併後的查詢決定，這裡只負責在有材料（論文或歷史）時作答。
+        """
         if not papers and not history:
             yield "目前知識庫沒有相關論文，請先匯入或抓取論文再提問。"
             return
@@ -98,11 +168,20 @@ class GroqClient:
         )
         context = format_papers(papers) if papers else "（這一輪沒有檢索到新的論文）"
         user = f"=== 論文資料 ===\n{context}\n\n=== 問題 ===\n{question}"
+        produced = False
         try:
-            yield from self.stream_chat(system, user, history=history)
+            for delta in self.stream_chat(system, user, history=history):
+                produced = True
+                yield delta
         except Exception as e:
             self.logger.error(f"串流問答失敗: {e}")
-            yield "回答時發生錯誤，請稍後再試。"
+            # 已開始串出內容時不要在中間插入錯誤訊息；完全沒產出才給兜底，絕不回空答案
+            if not produced:
+                yield "回答時發生錯誤，請稍後再試。"
+            return
+        if not produced:
+            self.logger.warning("串流問答未產生任何內容，回退提示語")
+            yield "目前無法產生回答，請稍後再試或換個說法提問。"
 
     def summarize(self, paper):
         """產生一篇論文的繁體中文重點摘要（2-3 句）。"""

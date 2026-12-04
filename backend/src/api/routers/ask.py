@@ -65,10 +65,13 @@ def ask(body: AskBody, user=Depends(get_current_user), store: Store = Depends(ge
     def gen():
         yield sse({"type": "conversation", "conversation_id": conv["id"]})
         try:
-            papers = service.retrieve(service.retrieval_query(question, history),
-                                      k=body.k, paper_ids=scope)
+            # 合併查詢、複雜度分類與失敗回退都收在 retrieve 內：
+            # 追問靠 history 補上語境，檢索失敗會自動退回原問題而非中斷回答
+            papers = service.retrieve(question, k=body.k, paper_ids=scope,
+                                      history=history)
         except Exception:
-            # 例外內容可能含路徑、連線字串或上游回應：只記在伺服器端
+            # 雙重回退都失敗的最後防線：例外內容可能含路徑、連線字串或上游回應，
+            # 只記在伺服器端，不把細節洩給客戶端，也不讓串流直接死掉
             logger.exception("檢索失敗")
             yield sse({"type": "error", "message": "檢索失敗，請稍後再試"})
             return

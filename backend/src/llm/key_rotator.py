@@ -20,13 +20,16 @@ class KeyRotator:
         self._i = 0
         self._blocked = {}       # key -> 解除冷卻的時間點
 
+    def _available(self, key):
+        return self._blocked.get(key, 0) <= self._now()
+
     def next(self):
         """回傳下一把可用金鑰；全被冷卻時回傳最快恢復的那把。"""
         n = len(self.keys)
         for _ in range(n):
             key = self.keys[self._i % n]
             self._i += 1
-            if self._blocked.get(key, 0) <= self._now():
+            if self._available(key):
                 return key
         # 全部冷卻中：挑最早會恢復的
         return min(self.keys, key=lambda k: self._blocked.get(k, 0))
@@ -35,3 +38,16 @@ class KeyRotator:
         """標記某把金鑰被限流，冷卻 cooldown 秒。"""
         self._blocked[key] = self._now() + self.cooldown
         self.logger.info(f"金鑰 …{str(key)[-4:]} 被限流，冷卻 {self.cooldown}s")
+
+    def wait_time(self, key=None):
+        """某把金鑰還要幾秒才解除冷卻（已可用則為 0）。
+
+        key 為 None 時回傳「等到至少有一把可用」所需的最短等待時間。
+        """
+        if key is not None:
+            return max(0, self._blocked.get(key, 0) - self._now())
+        return min(self.wait_time(k) for k in self.keys)
+
+    def all_blocked(self):
+        """是否所有金鑰都在冷卻中。"""
+        return not any(self._available(k) for k in self.keys)

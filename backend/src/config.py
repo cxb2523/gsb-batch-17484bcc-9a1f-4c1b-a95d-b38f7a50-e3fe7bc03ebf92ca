@@ -13,6 +13,11 @@ load_dotenv(ENV_PATH)
 
 # --- Groq (OpenAI 相容端點) ---
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+# 選填：多把金鑰以逗號分隔，批次高頻呼叫遇限流時自動輪替冷卻；
+# 未設定時回退使用 GROQ_API_KEY 單一金鑰。
+GROQ_API_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.strip()]
+# 金鑰被限流後的冷卻秒數（期間輪替會跳過它）。
+GROQ_KEY_COOLDOWN = int(os.getenv("GROQ_KEY_COOLDOWN", "60") or "60")
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 

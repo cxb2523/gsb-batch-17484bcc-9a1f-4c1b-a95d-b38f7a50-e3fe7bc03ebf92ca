@@ -952,6 +952,8 @@ Everything else is optional and safely skipped when unset.
 | Variable | Required | Description |
 | --- | :---: | --- |
 | `GROQ_API_KEY` | yes | Groq API key |
+| `GROQ_API_KEYS` | | Comma-separated extra keys; on 429 the hit key is cooled and skipped, and rejoins rotation after the cooldown |
+| `GROQ_KEY_COOLDOWN` | | Seconds a rate-limited key stays cooled (default `60`) |
 | `GROQ_MODEL` | | Model id (default `llama-3.3-70b-versatile`) |
 | `GROQ_BASE_URL` | | OpenAI-compatible endpoint override |
 | `DISCORD_BOT_TOKEN` | bot | Discord bot token |

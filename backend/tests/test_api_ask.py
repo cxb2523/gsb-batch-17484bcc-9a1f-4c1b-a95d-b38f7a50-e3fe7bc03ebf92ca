@@ -22,8 +22,11 @@ class StubAskService:
     def __init__(self):
         self.calls = []
 
-    def retrieve(self, question, k=4, paper_ids=None):
-        self.calls.append({"query": question, "paper_ids": paper_ids})
+    def retrieve(self, question, k=4, paper_ids=None, history=None):
+        # 與真實 AskService 相同：先把歷史壓縮進查詢，再記錄實際檢索用的 query
+        query = self.retrieval_query(question, history)
+        self.calls.append({"query": query, "paper_ids": paper_ids,
+                           "history": history or []})
         if paper_ids is not None:
             return [p for p in PAPERS if p["id"] in paper_ids]
         return PAPERS
@@ -32,7 +35,6 @@ class StubAskService:
     retrieval_query = staticmethod(ask_module.AskService.retrieval_query)
 
     def stream(self, question, papers, history=None):
-        self.calls[-1]["history"] = history
         yield "答案"
         yield "第二段"
 
@@ -145,7 +147,7 @@ def test_share_and_public_read(api, auth):
 
 def test_stream_errors_do_not_leak_exception_details(api, auth):
     class Boom(StubAskService):
-        def retrieve(self, question, k=4, paper_ids=None):
+        def retrieve(self, question, k=4, paper_ids=None, history=None):
             raise RuntimeError("postgresql://air:s3cret@db:5432 connection refused")
 
     prev = ask_module.set_ask_service(Boom())
@@ -216,11 +218,11 @@ def test_ask_scoped_to_project_and_followups_keep_the_scope(api, auth):
 
     convs = api.get(f"/api/conversations?project_id={project['id']}", headers=auth).json()
     conv_id = convs["items"][0]["id"]
-    # 追問不帶 project_id：沿用對話所屬專案
+    # 追問不帶 project_id：沿用對話所屬專案；檢索查詢帶有上一輪的語境
     api.post("/api/ask", headers=auth, json={"question": "那缺點呢", "conversation_id": conv_id})
     call = _service().calls[-1]
     assert call["paper_ids"] == ["p1"]
-    assert call["query"] == "第一題 那缺點呢"
+    assert "第一題" in call["query"] and "那缺點呢" in call["query"]
     assert [m["role"] for m in call["history"]] == ["user", "assistant"]
     assert api.get(f"/api/projects/{project['id']}", headers=auth).json()[
         "conversation_count"] == 1

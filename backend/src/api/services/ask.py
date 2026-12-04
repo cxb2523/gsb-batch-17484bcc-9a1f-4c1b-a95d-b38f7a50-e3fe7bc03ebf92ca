@@ -7,7 +7,7 @@ import threading
 
 from src import config
 from src.agent.adaptive_rag import classify_complexity
-from src.llm.groq_client import GroqClient
+from src.llm.groq_client import GroqClient, build_context_query
 from src.rag.query_transform import QueryTransformer
 from src.rag.retrievers.hybrid import HybridRetriever
 from src.rag.retrievers.multi_query import MultiQueryRetriever
@@ -73,36 +73,69 @@ class AskService:
                 return [p for p, _ in self.reranker.rerank(question, cands, k=k)]
             return retriever.search(question, k=k)
 
-    def retrieve(self, question, k=4, paper_ids=None):
+    def retrieve(self, question, k=4, paper_ids=None, history=None):
         """adaptive：none 不檢索、simple 混合檢索、complex 多查詢（+可選精排）。
 
         paper_ids 不為 None 時只在該範圍內檢索（專案或指定論文）。
+        history 不為空時先把最近對話壓縮進查詢，讓「那它的缺點呢？」這類
+        追問也能檢索到相關論文；複雜度分類看到的是合併後的查詢。
+        合併查詢檢索失敗時回退用原問題重試，不拋錯、不回空答案路徑。
         """
+        query = self.retrieval_query(question, history)
         if paper_ids is not None:
-            return self._scoped_search(question, paper_ids, k=k)
+            return self._scoped_search(query, paper_ids, k=k,
+                                       fallback_query=question)
         if self.store.count_papers() == 0:
             return []
-        level = classify_complexity(question)
+        try:
+            return self._adaptive_search(query, k=k)
+        except Exception as e:
+            # 查詢改寫、embedding 或索引失敗：用原問題再試一次，仍失敗才放棄
+            self.logger.error(f"合併查詢檢索失敗，回退原問題：{e}")
+            if query == question:
+                return []
+            try:
+                return self._adaptive_search(question, k=k)
+            except Exception:
+                self.logger.exception("原問題檢索也失敗")
+                return []
+
+    def _adaptive_search(self, query, k=4):
+        """依複雜度分派檢索；分類器看的是（已合併歷史的）完整查詢。
+
+        只有注入過 LLM 時才讓 LLM 參與分類，避免離線/未設定金鑰時誤打外部服務；
+        LLM 不可用時 classify_complexity 自身會回退啟發式。
+        """
+        level = classify_complexity(query, llm=self._llm)
         if level == "none":
             return []
         if level == "complex":
-            return self._multi_search(question, k=k)
-        return self._simple_search(question, k=k)
+            return self._multi_search(query, k=k)
+        return self._simple_search(query, k=k)
 
-    def _scoped_search(self, question, paper_ids, k=4):
+    def _scoped_search(self, question, paper_ids, k=4, fallback_query=None):
         """限定範圍的檢索：使用者已經挑好文獻，不做複雜度分派，一律檢索。
 
         先在範圍內做混合檢索；若命中不足 k 篇（例如問題用詞和摘要差很遠），
         用範圍內其餘論文補滿，確保回答一定建立在使用者指定的文獻上。
+        合併查詢失敗時以 fallback_query（原問題）重試一次。
         """
         allowed = list(dict.fromkeys(paper_ids))
         if not allowed:
             return []
         allowed_set = set(allowed)
-        with self._lock:
-            self.hybrid.index()
-            hits = self.hybrid.retrieve(question, k=k, fetch=max(50, k * 5),
-                                        where=lambda p: p.get("id") in allowed_set)
+        try:
+            hits = self._scope_hits(question, allowed_set, k)
+        except Exception as e:
+            self.logger.error(f"範圍檢索失敗，回退原問題：{e}")
+            if not fallback_query or fallback_query == question:
+                return []
+            try:
+                hits = self._scope_hits(fallback_query, allowed_set, k)
+            except Exception:
+                # 原路徑也失敗：不拋錯，交給後續補滿邏輯（或直接回空）
+                self.logger.exception("原問題範圍檢索也失敗")
+                hits = []
         papers = [p for p, _ in hits]
         if len(papers) < k:
             seen = {p["id"] for p in papers}
@@ -112,6 +145,12 @@ class AskService:
                 if pid not in seen and (p := self.store.get_paper(pid)):
                     papers.append(p)
         return papers[:k]
+
+    def _scope_hits(self, question, allowed_set, k):
+        with self._lock:
+            self.hybrid.index()
+            return self.hybrid.retrieve(question, k=k, fetch=max(50, k * 5),
+                                        where=lambda p: p.get("id") in allowed_set)
 
     @staticmethod
     def citations(papers):
@@ -133,10 +172,12 @@ class AskService:
 
     @staticmethod
     def retrieval_query(question, history):
-        """追問常省略主詞（「那它的缺點呢？」），檢索時把上一個問題一起帶入。"""
-        previous = next((m["content"] for m in reversed(history or [])
-                         if m.get("role") == "user"), "")
-        return f"{previous[:300]} {question}".strip() if previous else question
+        """追問常省略主詞（「那它的缺點呢？」），把最近對話壓縮進檢索查詢。
+
+        實作在 GroqClient.build_context_query：只取最近若干輪、逐則與整條查詢
+        都截斷；無歷史時原樣回傳問題。
+        """
+        return build_context_query(question, history)
 
 
 _service = None
