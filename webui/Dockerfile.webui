@@ -1,0 +1,28 @@
+FROM node:26-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+
+FROM deps AS build
+ARG GIT_HASH
+ENV GIT_HASH=$GIT_HASH
+COPY . .
+RUN npm run build
+
+FROM node:26-alpine AS runner
+WORKDIR /app
+COPY --from=build /app/dist ./dist
+# serve.json: SPA fallback to index.html for app routes only — a missing file
+# under /assets/ answers 404 instead of index.html, so a tab still holding
+# the previous build's chunk names fails loudly (and reloads, see
+# src/lib/stale-build.ts) rather than parsing HTML as JavaScript.
+COPY serve.json ./serve.json
+RUN npm install -g serve@14.2.8
+# The entrypoint writes dist/config.js from HOST_API_URL at every start, so the
+# image carries no installation-specific address. The file belongs to "node"
+# so the container may also run as uid 1000.
+COPY scripts/docker-entrypoint.sh /usr/local/bin/ontheia-webui-entrypoint
+RUN chmod 0755 /usr/local/bin/ontheia-webui-entrypoint && chown node:node dist/config.js
+EXPOSE 5173
+ENTRYPOINT ["ontheia-webui-entrypoint"]
+CMD ["serve", "dist", "-c", "../serve.json", "-l", "5173"]
